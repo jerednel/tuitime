@@ -75,14 +75,58 @@ export function discoverProjects() {
   return projects.filter((p) => !wtPaths.has(safeRealpath(p.path)));
 }
 
-// Flatten to displayable rows: [{ label, path, depth }]
-export function flattenProjects(projects) {
+// Flatten to displayable rows, honoring fold state and archived worktrees.
+// Project rows: { kind:'project', label, path, depth:0, wtCount, visCount, expanded }
+// Worktree rows: { kind:'wt', label, path, projPath, depth:1, archived }
+export function flattenProjects(projects, opts = {}) {
+  const { expanded, archived, showArchived = false } = opts;
   const rows = [];
   for (const p of projects) {
-    rows.push({ label: p.name, path: p.path, depth: 0 });
-    for (const w of p.worktrees) {
-      rows.push({ label: w.name, path: w.path, depth: 1 });
+    const visible = p.worktrees.filter(
+      (w) => showArchived || !archived?.has(w.path)
+    );
+    const isExpanded = Boolean(expanded?.has(p.path)) && visible.length > 0;
+    rows.push({
+      kind: 'project',
+      label: p.name,
+      path: p.path,
+      depth: 0,
+      wtCount: p.worktrees.length,
+      visCount: visible.length,
+      expanded: isExpanded,
+    });
+    if (isExpanded) {
+      for (const w of visible) {
+        rows.push({
+          kind: 'wt',
+          label: w.name,
+          path: w.path,
+          projPath: p.path,
+          depth: 1,
+          archived: Boolean(archived?.has(w.path)),
+        });
+      }
     }
   }
   return rows;
+}
+
+// Create a worktree as a sibling dir of the repo: <repo>--<sanitized-branch>.
+// Tries a new branch first, then falls back to checking out an existing one.
+export function createWorktree(repoPath, branch) {
+  const sane = branch.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!sane) throw new Error('invalid branch name');
+  const dest = path.join(
+    path.dirname(repoPath),
+    `${path.basename(repoPath)}--${sane}`
+  );
+  const opts = { encoding: 'utf8', timeout: 15000, stdio: 'pipe' };
+  try {
+    execFileSync('git', ['-C', repoPath, 'worktree', 'add', '-b', branch, dest], opts);
+  } catch {
+    execFileSync('git', ['-C', repoPath, 'worktree', 'add', dest, branch], opts);
+  }
+  // Canonicalize so the result matches paths reported by `git worktree list`
+  // (e.g. /tmp vs /private/tmp on macOS).
+  return safeRealpath(dest);
 }

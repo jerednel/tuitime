@@ -31,13 +31,42 @@ Requires Node ≥ 20 and the `claude` CLI on your PATH.
 | `ctrl+k` | focus up (shell → Claude)       |
 | `ctrl+q` | quit                            |
 
-In the tree: `↑`/`↓` or `j`/`k` to move, `enter` to open a project, `r` to
-rescan, `g`/`G` for top/bottom, `q` to quit. Mouse works too: click to focus,
-click a selected row to open it, wheel to scroll.
+In the tree:
+
+| Key             | Action                                    |
+| --------------- | ----------------------------------------- |
+| `↑`/`↓`, `j`/`k`| move selection                            |
+| `enter`         | open project (spawns Claude + shell)      |
+| `→`/`l`, `space`| expand worktrees                          |
+| `←`/`h`         | collapse (from a worktree: fold parent)   |
+| `n`             | new worktree — created and opened         |
+| `a`             | archive / unarchive a worktree            |
+| `A`             | show / hide archived worktrees            |
+| `r`             | rescan project roots                      |
+| `g`/`G`, `q`    | top / bottom, quit                        |
+
+Mouse works too: click to focus, click a selected row to open it, click a
+fold marker to toggle it, wheel to scroll.
 
 Every other key goes straight to the focused pane's PTY, so Claude Code's own
 keybindings — and your shell's — work untouched. If an embedded process
 exits, press `enter` in its pane to restart it.
+
+## Worktree workflow
+
+Press `n` on a project to spin up a worktree — it runs
+`git worktree add` (new branch, falling back to an existing one), creates the
+checkout as a sibling dir (`repo--branch`), and immediately opens it with its
+own Claude Code instance and shell:
+
+![creating a worktree](docs/worktree.png)
+
+When you're done with a branch, `a` archives its worktree so it stops
+polluting the sidebar — the checkout and any running sessions are untouched,
+it's just hidden. `A` shows archived worktrees (dimmed) so you can `a` them
+back. Projects fold with `h`/`l`; collapsed projects show a `[n]` worktree
+count. Fold and archive state persist across runs in
+`~/.config/tuitime/state.json`.
 
 ## The shell pane
 
@@ -50,7 +79,8 @@ poking at the repo while Claude works above it:
 
 The tree lists every git repo under your roots plus each repo's linked
 worktrees (`git worktree list`), so a branch checked out in a worktree is one
-keystroke away. A green `●` marks projects with a live Claude instance:
+keystroke away. A green `●` marks projects with a live Claude instance, and
+`▸`/`▾` markers fold each project's worktrees:
 
 ![project and worktree tree](docs/tree.png)
 

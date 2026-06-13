@@ -2,9 +2,9 @@
 // tuitime — a Claude Code harness TUI.
 //
 //   ┌ Projects ─┐┌ Claude · <project> ──────────────┐
-//   │ repo      ││                                  │
-//   │  └ wt     ││        claude code instance      │
-//   │ repo2     ││                                  │
+//   │ ▸ repo [2]││                                  │
+//   │ ▾ repo2   ││        claude code instance      │
+//   │   └ wt    ││                                  │
 //   │           │└──────────────────────────────────┘
 //   │           │┌ Shell · <project> ───────────────┐
 //   │           ││ $                                │
@@ -14,7 +14,8 @@
 import path from 'path';
 import { Screen, blitTerminal } from './screen.js';
 import { TermSession } from './session.js';
-import { discoverProjects, flattenProjects } from './projects.js';
+import { discoverProjects, flattenProjects, createWorktree } from './projects.js';
+import { loadState, saveState } from './state.js';
 
 const CLAUDE_CMD = process.env.TUITIME_CLAUDE_CMD || 'claude';
 const SHELL_CMD = process.env.TUITIME_SHELL || process.env.SHELL || '/bin/zsh';
@@ -24,19 +25,64 @@ const stdin = process.stdin;
 
 // ---------------------------------------------------------------- state
 
+const state = loadState(); // { archived: Set, expanded: Set }
+let showArchived = false;
+
 let projects = discoverProjects();
-let rows = flattenProjects(projects);
+let rows = [];
 let selIndex = 0;
 let treeScroll = 0;
 
 let focus = 'tree'; // 'tree' | 'main' | 'shell'
 let lastRight = 'main'; // pane ctrl+l returns to
 let activePath = null; // project shown in main/shell panes
+let activeProjPath = null; // main repo of activePath (for tree highlight)
 
 const sessions = new Map(); // path -> { claude, shell }
 
+// One-line modal for text entry (worktree branch names).
+let input = { active: false, prompt: '', value: '', onSubmit: null };
+let promptCursor = null;
+
+let flashMsg = '';
+let flashTimer = null;
+
 const screen = new Screen(stdout.columns || 80, stdout.rows || 24);
 let layout = null;
+
+// ---------------------------------------------------------------- tree data
+
+function rebuildRows(selectPath) {
+  rows = flattenProjects(projects, {
+    expanded: state.expanded,
+    archived: state.archived,
+    showArchived,
+  });
+  if (selectPath) {
+    const i = rows.findIndex((r) => r.path === selectPath);
+    if (i >= 0) selIndex = i;
+  }
+  selIndex = Math.min(selIndex, Math.max(0, rows.length - 1));
+  markDirty();
+}
+
+function projectOf(p) {
+  for (const pr of projects) {
+    if (pr.path === p) return pr.path;
+    if (pr.worktrees.some((w) => w.path === p)) return pr.path;
+  }
+  return null;
+}
+
+function flash(msg) {
+  flashMsg = msg;
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => {
+    flashMsg = '';
+    markDirty();
+  }, 4000);
+  markDirty();
+}
 
 // ---------------------------------------------------------------- layout
 
@@ -106,6 +152,7 @@ function ensureSessions(p) {
 
 function openProject(p) {
   activePath = p;
+  activeProjPath = projectOf(p);
   ensureSessions(p);
   resizeActiveSessions();
   setFocus('main');
@@ -133,6 +180,108 @@ function respawn(pane) {
 function setFocus(f) {
   focus = f;
   if (f === 'main' || f === 'shell') lastRight = f;
+  markDirty();
+}
+
+// ---------------------------------------------------------------- commands
+
+function toggleExpand(want) {
+  const row = rows[selIndex];
+  if (!row) return;
+  if (row.kind === 'wt') {
+    // Collapsing from a worktree folds its parent and selects it.
+    if (want === false) {
+      state.expanded.delete(row.projPath);
+      saveState(state);
+      rebuildRows(row.projPath);
+    }
+    return;
+  }
+  if (row.visCount === 0) return;
+  const has = state.expanded.has(row.path);
+  const next = want === undefined ? !has : want;
+  if (next) state.expanded.add(row.path);
+  else state.expanded.delete(row.path);
+  saveState(state);
+  rebuildRows(row.path);
+}
+
+function newWorktree() {
+  const row = rows[selIndex];
+  if (!row) return;
+  const projPath = row.kind === 'project' ? row.path : row.projPath;
+  openPrompt(`new worktree branch · ${path.basename(projPath)}`, (branch) => {
+    branch = branch.trim();
+    if (!branch) return;
+    try {
+      const dest = createWorktree(projPath, branch);
+      projects = discoverProjects();
+      state.expanded.add(projPath);
+      saveState(state);
+      rebuildRows(dest);
+      openProject(dest);
+      flash(`worktree ${branch} created`);
+    } catch (e) {
+      const err = (e.stderr || e.message || '').toString().trim().split('\n').pop();
+      flash(`worktree failed: ${err}`);
+    }
+  });
+}
+
+function toggleArchive() {
+  const row = rows[selIndex];
+  if (!row || row.kind !== 'wt') {
+    flash('archive: select a worktree');
+    return;
+  }
+  if (state.archived.has(row.path)) {
+    state.archived.delete(row.path);
+    flash(`unarchived ${row.label}`);
+  } else {
+    state.archived.add(row.path);
+    flash(`archived ${row.label} (A to view)`);
+  }
+  saveState(state);
+  rebuildRows();
+}
+
+function refreshProjects() {
+  projects = discoverProjects();
+  rebuildRows();
+}
+
+// ---------------------------------------------------------------- prompt
+
+function openPrompt(promptText, onSubmit) {
+  input = { active: true, prompt: promptText, value: '', onSubmit };
+  markDirty();
+}
+
+function closePrompt() {
+  input = { active: false, prompt: '', value: '', onSubmit: null };
+  markDirty();
+}
+
+function promptKeys(buf) {
+  const s = buf.toString('utf8');
+  if (s === '\x1b') return closePrompt();
+  if (s[0] === '\x1b') return; // arrows etc.
+  // Process per character so pasted input with a trailing newline submits.
+  for (const ch of s) {
+    if (ch === '\r' || ch === '\n') {
+      const { value, onSubmit } = input;
+      closePrompt();
+      onSubmit?.(value);
+      return;
+    }
+    if (ch === '\x7f' || ch === '\b') {
+      input.value = input.value.slice(0, -1);
+    } else if (ch === '\x15') {
+      input.value = '';
+    } else if (ch >= ' ') {
+      input.value += ch;
+    }
+  }
   markDirty();
 }
 
@@ -172,13 +321,32 @@ function drawTree() {
     if (idx >= rows.length) break;
     const row = rows[idx];
     const selected = idx === selIndex;
-    const running = sessions.get(row.path)?.claude && sessions.get(row.path).claude.exited === null;
-    const active = row.path === activePath;
+    const sess = sessions.get(row.path);
+    const running = sess?.claude && sess.claude.exited === null;
+    const active =
+      row.path === activePath ||
+      (row.kind === 'project' && !row.expanded && row.path === activeProjPath);
 
-    let base = selected ? (focus === 'tree' ? '7;36' : '7') : active ? '36' : '';
-    const indent = row.depth ? '  └ ' : ' ';
-    const label = (indent + row.label).slice(0, r.iw - 2);
-    // Fill the row so the selection bar spans the pane.
+    let base = selected
+      ? focus === 'tree'
+        ? '7;36'
+        : '7'
+      : active
+        ? '36'
+        : row.archived
+          ? '2'
+          : '';
+
+    let label;
+    if (row.kind === 'project') {
+      const marker = row.visCount > 0 ? (row.expanded ? '▾ ' : '▸ ') : '  ';
+      label = marker + row.label;
+      if (!row.expanded && row.visCount > 0) label += ` [${row.visCount}]`;
+    } else {
+      label = '  └ ' + row.label;
+    }
+    label = label.slice(0, r.iw - 2);
+
     screen.text(r.ix, r.iy + i, ' '.repeat(r.iw), base);
     screen.text(r.ix, r.iy + i, label, base);
     if (running) screen.text(r.ix + r.iw - 2, r.iy + i, '●', selected ? base : '32');
@@ -193,11 +361,30 @@ function drawTree() {
 function drawStatus() {
   const y = layout.rows - 1;
   const name = activePath ? ` ${path.basename(activePath)} ` : '';
-  const keys =
-    ' ^h tree  ^l chat  ^j down  ^k up  ^q quit │ tree: ↑↓/jk move · enter open · r refresh ';
+  let left;
+  if (flashMsg) {
+    left = ` ${flashMsg} `;
+  } else if (focus === 'tree') {
+    left =
+      ' jk move · enter open · ←→ fold · n new worktree · a archive · A archived · r scan · ^q quit ';
+  } else {
+    left = ' ^h tree  ^l chat  ^j down  ^k up  ^q quit ';
+  }
   screen.hline(0, y, layout.cols, ' ', '7');
-  screen.text(0, y, keys.slice(0, layout.cols), '7');
+  screen.text(0, y, left.slice(0, layout.cols), flashMsg ? '7;33' : '7');
   if (name) screen.text(Math.max(0, layout.cols - name.length), y, name, '7;1');
+}
+
+function drawPrompt() {
+  const w = Math.min(64, layout.cols - 8);
+  const x = Math.floor((layout.cols - w) / 2);
+  const y = Math.floor(layout.rows / 2) - 1;
+  for (let i = 0; i < 3; i++) screen.text(x, y + i, ' '.repeat(w), '');
+  screen.box(x, y, w, 3, input.prompt, '1;33');
+  screen.text(x + w - 14, y + 2, ' enter · esc ', '2');
+  const val = input.value.slice(-(w - 4));
+  screen.text(x + 2, y + 1, val, '');
+  promptCursor = { x: x + 2 + val.length, y: y + 1 };
 }
 
 function render() {
@@ -233,21 +420,27 @@ function render() {
   }
 
   drawStatus();
+  if (input.active) drawPrompt();
 
   let out = '\x1b[?2026h' + screen.serialize();
 
-  // Place the real cursor inside the focused terminal pane.
-  const sess = focus === 'main' ? claude : focus === 'shell' ? shell : null;
-  const rect = focus === 'main' ? layout.main : layout.shell;
+  // Place the real cursor: in the prompt modal, else in the focused pane.
   let cursorShown = false;
-  if (sess && sess.exited === null && !sess.cursorHidden()) {
-    const buf = sess.term.buffer.active;
-    if (buf.viewportY === buf.baseY) {
-      const cx = rect.ix + buf.cursorX;
-      const cy = rect.iy + buf.cursorY;
-      if (cx < rect.ix + rect.iw && cy < rect.iy + rect.ih) {
-        out += `\x1b[${cy + 1};${cx + 1}H\x1b[?25h`;
-        cursorShown = true;
+  if (input.active && promptCursor) {
+    out += `\x1b[${promptCursor.y + 1};${promptCursor.x + 1}H\x1b[?25h`;
+    cursorShown = true;
+  } else {
+    const sess = focus === 'main' ? claude : focus === 'shell' ? shell : null;
+    const rect = focus === 'main' ? layout.main : layout.shell;
+    if (sess && sess.exited === null && !sess.cursorHidden()) {
+      const buf = sess.term.buffer.active;
+      if (buf.viewportY === buf.baseY) {
+        const cx = rect.ix + buf.cursorX;
+        const cy = rect.iy + buf.cursorY;
+        if (cx < rect.ix + rect.iw && cy < rect.iy + rect.ih) {
+          out += `\x1b[${cy + 1};${cx + 1}H\x1b[?25h`;
+          cursorShown = true;
+        }
       }
     }
   }
@@ -262,11 +455,13 @@ function render() {
 const KEY = { CTRL_H: 0x08, CTRL_J: 0x0a, CTRL_K: 0x0b, CTRL_L: 0x0c, CTRL_Q: 0x11 };
 
 function onInput(buf) {
+  if (buf.length === 1 && buf[0] === KEY.CTRL_Q) return quit();
+  if (input.active) return promptKeys(buf);
+
   // Navigation keys are only intercepted as standalone keystrokes so that
   // pasted text containing these bytes still reaches the focused pane.
   if (buf.length === 1) {
     const b = buf[0];
-    if (b === KEY.CTRL_Q) return quit();
     if (b === KEY.CTRL_H) return setFocus('tree');
     if (b === KEY.CTRL_L) {
       if (focus === 'tree' && !activePath && rows[selIndex]) openProject(rows[selIndex].path);
@@ -302,12 +497,17 @@ function treeKeys(s) {
   if (s === 'k' || s === '\x1b[A') return moveSel(-1);
   if (s === 'g') return setSel(0);
   if (s === 'G') return setSel(rows.length - 1);
-  if (s === 'r') {
-    projects = discoverProjects();
-    rows = flattenProjects(projects);
-    setSel(Math.min(selIndex, Math.max(0, rows.length - 1)));
-    return;
+  if (s === 'l' || s === '\x1b[C') return toggleExpand(true);
+  if (s === 'h' || s === '\x1b[D') return toggleExpand(false);
+  if (s === ' ') return toggleExpand();
+  if (s === 'n') return newWorktree();
+  if (s === 'a') return toggleArchive();
+  if (s === 'A') {
+    showArchived = !showArchived;
+    rebuildRows();
+    return flash(showArchived ? 'showing archived worktrees' : 'hiding archived worktrees');
   }
+  if (s === 'r') return refreshProjects();
   if (s === '\r' && rows[selIndex]) return openProject(rows[selIndex].path);
 }
 
@@ -329,6 +529,7 @@ function hitPane(x, y) {
 }
 
 function handleMouse(s) {
+  if (input.active) return;
   const re = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
   let m;
   while ((m = re.exec(s))) {
@@ -347,8 +548,16 @@ function handleMouse(s) {
       } else if (press && btn === 0) {
         const idx = treeScroll + (my - layout.tree.iy);
         if (idx >= 0 && idx < rows.length) {
-          if (idx === selIndex) openProject(rows[idx].path);
-          else setSel(idx);
+          const row = rows[idx];
+          const onMarker = row.kind === 'project' && mx <= layout.tree.ix + 1;
+          if (onMarker && row.visCount > 0) {
+            setSel(idx);
+            toggleExpand();
+          } else if (idx === selIndex) {
+            openProject(row.path);
+          } else {
+            setSel(idx);
+          }
         }
         setFocus('tree');
       }
@@ -398,6 +607,7 @@ function main() {
     process.exit(1);
   }
   computeLayout();
+  rebuildRows();
   enterScreen();
 
   stdin.setRawMode(true);
@@ -417,8 +627,6 @@ function main() {
     process.exit(1);
   });
 
-  // Pre-select the first project for a one-keystroke start.
-  if (rows.length > 0) selIndex = 0;
   markDirty();
 }
 

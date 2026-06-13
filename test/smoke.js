@@ -15,6 +15,7 @@ const p = pty.spawn('node', ['src/index.js'], {
     ...process.env,
     TUITIME_CLAUDE_CMD: 'bash',
     TUITIME_SHELL: 'bash',
+    TUITIME_STATE: '/tmp/tuitime-smoke-state.json',
   },
 });
 
@@ -22,13 +23,13 @@ let out = '';
 p.onData((d) => (out += d));
 
 const steps = [
-  [400, '\r'], // open first project (spawns "claude" stub + shell)
-  [1200, 'echo MAIN_PANE_OK\r'], // type into main pane (bash stub)
-  [2000, '\x0a'], // ctrl+j -> down to shell
-  [2400, 'echo SHELL_PANE_OK\r'],
-  [3200, '\x0b'], // ctrl+k -> up to main
-  [3400, '\x08'], // ctrl+h -> tree
-  [3600, '\x11'], // ctrl+q -> quit
+  [600, '\r'], // open first project (spawns "claude" stub + shell)
+  [2200, 'echo MAIN_PANE_OK\r'], // type into main pane (bash stub)
+  [3200, '\x0a'], // ctrl+j -> down to shell
+  [3600, 'echo SHELL_PANE_OK\r'],
+  [4600, '\x0b'], // ctrl+k -> up to main
+  [4800, '\x08'], // ctrl+h -> tree
+  [5000, '\x11'], // ctrl+q -> quit
 ];
 for (const [t, keys] of steps) setTimeout(() => p.write(keys), t);
 

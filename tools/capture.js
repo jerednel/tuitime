@@ -176,7 +176,11 @@ const p = pty.spawn('node', ['src/index.js'], {
   cols: COLS,
   rows: ROWS,
   cwd: root,
-  env: { ...process.env, TUITIME_ROOTS: DEMO_ROOT },
+  env: {
+    ...process.env,
+    TUITIME_ROOTS: DEMO_ROOT,
+    TUITIME_STATE: '/tmp/tuitime-capture-state.json',
+  },
 });
 
 let plain = '';
@@ -215,9 +219,7 @@ async function type(s, delay = 40) {
 try {
   await waitFor(/rocket-api/);
   await sleep(500);
-  p.write('j'); // selection starts on cli-tools; move down past its worktree
-  await sleep(150);
-  p.write('j');
+  p.write('j'); // selection starts on cli-tools (collapsed); move to rocket-api
   await sleep(150);
   p.write('\r'); // open rocket-api -> spawns claude + shell
 
@@ -240,12 +242,24 @@ try {
   await sleep(1200);
   await shot('shell', 'tuitime — shell pane focused');
 
-  p.write('\x08'); // ctrl+h -> tree
+  p.write('\x08'); // ctrl+h -> tree (selection on rocket-api)
   await sleep(300);
-  p.write('j'); // move selection to a worktree row
+  p.write('l'); // expand rocket-api
+  await sleep(300);
+  p.write('j'); // select the feat/auth worktree
   await sleep(300);
   await shot('tree', 'tuitime — project & worktree tree');
 
+  p.write('k'); // back to rocket-api
+  await sleep(200);
+  p.write('n'); // new-worktree prompt
+  await sleep(300);
+  await type('feat/payments');
+  await sleep(300);
+  await shot('worktree', 'tuitime — creating a worktree');
+  p.write('\x1b'); // cancel the prompt
+
+  await sleep(300);
   p.write('\x11'); // ctrl+q
   await sleep(800);
 } catch (e) {
