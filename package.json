@@ -1,0 +1,21 @@
+{
+  "name": "tuitime",
+  "version": "0.1.0",
+  "description": "A Claude Code harness TUI: project/worktree tree, embedded Claude Code, and a shell pane",
+  "type": "module",
+  "bin": {
+    "tuitime": "./src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "smoke": "node test/smoke.js",
+    "postinstall": "chmod +x node_modules/node-pty/prebuilds/*/spawn-helper 2>/dev/null || true"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@xterm/headless": "^5.5.0",
+    "node-pty": "^1.0.0"
+  }
+}
